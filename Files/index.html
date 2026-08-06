@@ -297,11 +297,22 @@
           });
         }
 
-        // Add a lobby player
+        // Add or update a lobby player. Roster updates can land out of order, and
+        // damage only ever climbs within a match, so a slow update can't write back
+        // a stale figure. The get and put share one transaction so two concurrent
+        // updates can't both read the same value before either writes.
         async addLobbyPlayer(player){
           const tx = this.db.transaction('lobby', 'readwrite');
           const store = tx.objectStore('lobby');
-          store.put(player);
+          const request = store.get(player.playerId);
+
+          request.onsuccess = () => {
+            const existing = request.result;
+            store.put(existing
+              ? {...existing, ...player, damage: Math.max(player.damage || 0, existing.damage || 0)}
+              : player);
+          };
+
           return new Promise((resolve, reject) => {
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error);
@@ -362,7 +373,30 @@
         }
       }
 
-      async function getPlayHours(playerId) {
+      // CS2 hours from csrep.gg. Throws if the player is unknown to csrep or the
+      // API doesn't hand back an hours value, so the caller can fall back to Steam.
+      async function getCSRepPlayHours(playerId) {
+        const res = await fetch(`https://csrep.gg/api/players/${playerId}`, {
+          headers: {
+            "X-API-Key": '99943a5e941166f68d7a481151e262ed12e6fcb69168a48f83aca7880f76c3b4'
+          }
+        });
+
+        if (!res.ok) {
+          throw new Error(`CSRep API error: ${res.status}`);
+        }
+
+        const data = await res.json();
+        console.log(data)
+
+        if (data?.status !== 'OK' || typeof data?.result?.cs2_hours !== "number") {
+          throw new Error('CSRep API returned no hours');
+        }
+
+        return Math.round(data.result.cs2_hours);
+      }
+
+      async function getSteamPlayHours(playerId) {
         const url =
           "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?" +
           new URLSearchParams({
@@ -386,6 +420,14 @@
 
         // Steam returns minutes → convert to hours
         return Math.round(game.playtime_forever / 60);
+      }
+
+      async function getPlayHours(playerId) {
+        try {
+          return await getCSRepPlayHours(playerId);
+        } catch (e) {
+          return await getSteamPlayHours(playerId);
+        }
       }
 
       function getTimeToDamageClass(ttd) {
@@ -551,6 +593,33 @@
           `;
       }
 
+      // Roster updates fire on every kill (damage changes), so the expensive lookups
+      // are cached on the lobby record. Overwolf doesn't await our async listener,
+      // so several updates for the same player can be in flight at once — without
+      // this map each one reads an empty cache and starts its own round of calls.
+      const pendingPlayerData = new Map();
+
+      async function getPlayerData(playerId, cached){
+        // `!= null` rather than a truthiness check: 0 hours is a real value for a
+        // private profile, and treating it as a miss re-hits the API on every kill.
+        if(cached && cached.records && cached.hours != null && cached.leetifyStats){
+          return {records: cached.records, hours: cached.hours, leetifyStats: cached.leetifyStats}
+        }
+
+        let pending = pendingPlayerData.get(playerId)
+        if(!pending){
+          pending = (async () => ({
+            records: cached?.records ?? await cs2TrackerDB.calculateHistoryRecords(steamUserId, playerId),
+            hours: cached?.hours ?? await getPlayHours(playerId),
+            leetifyStats: cached?.leetifyStats ?? await getLeetifyStats(playerId)
+          }))()
+          pendingPlayerData.set(playerId, pending)
+          pending.finally(() => pendingPlayerData.delete(playerId))
+        }
+
+        return pending
+      }
+
       async function renderTeam(team){
         const tbody = document.getElementById(`${team}-players`);
         const players = await cs2TrackerDB.getLobbyPlayersByTeam(team);
@@ -574,9 +643,7 @@
                 if(rosterInfo['steamid'] != '0' && rosterInfo['team']){
                   let player = {playerId: rosterInfo['steamid'], team: rosterInfo['team'], name: rosterInfo['nickname'], damage: rosterInfo['damage'] || 0}
                   const existingPlayer = await cs2TrackerDB.getLobbyPlayer(player.playerId);
-                  player.records = existingPlayer && existingPlayer.records ? existingPlayer.records : await cs2TrackerDB.calculateHistoryRecords(steamUserId, player.playerId);
-                  player.hours = existingPlayer && existingPlayer.hours ? existingPlayer.hours : await getPlayHours(player.playerId);
-                  player.leetifyStats = existingPlayer && existingPlayer.leetifyStats ? existingPlayer.leetifyStats : await getLeetifyStats(player.playerId);
+                  Object.assign(player, await getPlayerData(player.playerId, existingPlayer))
                   await cs2TrackerDB.addLobbyPlayer(player)
                   renderTeam(rosterInfo['team'])
                 }
@@ -786,7 +853,7 @@
             seasonIds = r['data']['metadata']['premierSeasons'].map(season => season.id);
           } catch (e) {
             console.warn('Failed to get season IDs, using defaults [1, 2, 3]');
-            seasonIds = [1, 2, 3];
+            seasonIds = [1, 2, 3, 4];
           }
           let promises = []
           seasonIds.forEach(seasonId => {
