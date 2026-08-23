@@ -373,12 +373,14 @@
         }
       }
 
-      // CS2 hours from csrep.gg. Throws if the player is unknown to csrep or the
-      // API doesn't hand back an hours value, so the caller can fall back to Steam.
-      async function getCSRepPlayHours(playerId) {
+      // Full csrep.gg player. Throws if the player is unknown, so callers can fall back.
+      async function getCSRepPlayer(playerId) {
         const res = await fetch(`https://csrep.gg/api/players/${playerId}`, {
           headers: {
-            "X-API-Key": '99943a5e941166f68d7a481151e262ed12e6fcb69168a48f83aca7880f76c3b4'
+            "X-API-Key": '99943a5e941166f68d7a481151e262ed12e6fcb69168a48f83aca7880f76c3b4',
+            // Same URL serves v1 without this, and v1 has no reputation or bans
+            // array — an unrecognised value degrades silently rather than erroring.
+            "X-API-Version": "2"
           }
         });
 
@@ -388,11 +390,11 @@
 
         const data = await res.json();
 
-        if (data?.status !== 'OK' || typeof data?.result?.cs2_hours !== "number") {
-          throw new Error('CSRep API returned no hours');
+        if (data?.status !== 'OK' || !data?.result) {
+          throw new Error('CSRep API returned no player');
         }
 
-        return Math.round(data.result.cs2_hours);
+        return data.result;
       }
 
       async function getSteamPlayHours(playerId) {
@@ -421,12 +423,40 @@
         return Math.round(game.playtime_forever / 60);
       }
 
-      async function getPlayHours(playerId) {
+      // Hours, trust score and ban count all come out of one csrep lookup. cs2_hours
+      // is null for plenty of players even with a public profile, so hours falls back
+      // to Steam on its own rather than writing off the whole profile.
+      async function getPlayerProfile(playerId) {
+        let csrep = null;
         try {
-          return await getCSRepPlayHours(playerId);
+          csrep = await getCSRepPlayer(playerId);
         } catch (e) {
-          return await getSteamPlayHours(playerId);
+          console.warn('CSRep lookup failed for', playerId, e);
         }
+
+        let hours = typeof csrep?.cs2_hours === "number" ? Math.round(csrep.cs2_hours) : null;
+        if (hours === null) {
+          try {
+            hours = await getSteamPlayHours(playerId);
+          } catch (e) {
+            console.warn('Steam hours lookup failed for', playerId, e);
+          }
+        }
+
+        const bans = Array.isArray(csrep?.bans) ? csrep.bans : null;
+        return {
+          hours,
+          trust: typeof csrep?.reputation?.trust_score === "number" ? Math.round(csrep.reputation.trust_score) : null,
+          bans: bans ? bans.length : null,
+          // Only source is guaranteed; everything else can be null.
+          banDetails: bans ? bans.map(b => ({
+            source: b.source,
+            type: b.type ?? null,
+            reason: b.reason ?? null,
+            starts_at: b.starts_at ?? null,
+            ends_at: b.ends_at ?? null
+          })) : []
+        };
       }
 
       function getTimeToDamageClass(ttd) {
@@ -436,11 +466,18 @@
           return 'stat-negative';
       }
 
-      function getPreAimClass(preaim) {
-          if(preaim === '-') return ''
-          if(preaim > 7) return 'stat-positive';
-          if(preaim > 5) return 'stat-neutral';
-          return 'stat-negative';
+      function getTrustClass(trust) {
+          if(trust === '-') return ''
+          if(trust >= 98) return 'trust-high';
+          if(trust >= 60) return 'trust-good';
+          if(trust >= 40) return 'trust-mid';
+          if(trust >= 20) return 'trust-low';
+          return 'trust-bad';
+      }
+
+      function getBansClass(bans) {
+          if(bans === '-') return ''
+          return bans > 0 ? 'stat-negative' : 'stat-positive';
       }
 
       async function getLeetifyStats(playerId) {
@@ -452,18 +489,17 @@
 
         const res = await fetch(url);
         if (!res.ok) {
-          return {reaction_time_ms: '-', preaim: '-'}
+          return {reaction_time_ms: '-'}
         }
 
         const data = await res.json();
 
         if(!data.stats){
-          return {reaction_time_ms: '-', preaim: '-'}
+          return {reaction_time_ms: '-'}
         }
         
         let stats = {
-          reaction_time_ms: Math.round(data.stats.reaction_time_ms),
-          preaim: Math.round(data.stats.preaim)
+          reaction_time_ms: Math.round(data.stats.reaction_time_ms)
         }
         
         return stats
@@ -475,6 +511,59 @@
           // in-app browser. csrep.gg's Cloudflare challenge loops infinitely
           // inside the embedded browser, so we hand the URL off to Chrome/etc.
           overwolf.utils.openUrlInDefaultBrowser(`https://csrep.gg/player/${playerId}`)
+        }
+      }
+
+      // Opens every player on a team. Staggered, because firing five
+      // openUrlInDefaultBrowser calls back to back can get some of them dropped.
+      async function openAllCSRep(team){
+        const players = await cs2TrackerDB.getLobbyPlayersByTeam(team)
+
+        for(const player of players){
+          if(player.playerId == steamUserId){
+            continue
+          }
+          overwolf.utils.openUrlInDefaultBrowser(`https://csrep.gg/player/${player.playerId}`)
+          await new Promise(resolve => setTimeout(resolve, 300))
+        }
+      }
+
+      function formatBanDate(value){
+        if(!value){
+          return '—'
+        }
+        const d = new Date(value)
+        return isNaN(d) ? value : d.toLocaleDateString(undefined, {year: 'numeric', month: 'short', day: 'numeric'})
+      }
+
+      function openBansModal(encodedPlayerName, el){
+        const playerName = decodeURIComponent(encodedPlayerName)
+        const bans = JSON.parse(decodeURIComponent(el.dataset.bans))
+        if(!bans.length){
+          return
+        }
+
+        document.getElementById('bans-modal-title').textContent = `Bans - ${playerName}`
+        document.getElementById('bans-modal-content').innerHTML = bans.map(ban => `
+          <div class="ban-entry">
+            <div class="ban-entry-head">
+              <span class="ban-source">${ban.source}</span>
+              ${ban.type ? `<span class="ban-type">${ban.type}</span>` : ''}
+            </div>
+            ${ban.reason ? `<div class="ban-reason">${ban.reason}</div>` : ''}
+            <div class="ban-dates">${formatBanDate(ban.starts_at)}   →   ${formatBanDate(ban.ends_at)}</div>
+          </div>
+        `).join('')
+        MicroModal.show('bans-modal')
+      }
+
+      // URLs currently shown in the matchrooms modal, so "Open all" can reach them.
+      let currentMatchroomUrls = []
+
+      async function openAllMatchrooms(){
+        for(const url of currentMatchroomUrls){
+          overwolf.utils.openUrlInDefaultBrowser(url)
+          await new Promise(resolve => setTimeout(resolve, 300))
         }
       }
 
@@ -496,6 +585,7 @@
         let matchroomsModalTitle = document.getElementById('matchrooms-modal-title')
         let matchroomsModalContent = document.getElementById('matchrooms-modal-content')
         matchroomsModalTitle.textContent = `Matchrooms ${withOrAgainst} ${playerName}`
+        currentMatchroomUrls = matches.map(match => getMatchUrl(match.matchId))
         matchroomsModalContent.innerHTML = matches.map(match => `<a class="matchroom-result matchroom-result-${match.result}" href="${getMatchUrl(match.matchId)}">${match.result[0].toUpperCase()}</a>`).join('')
         MicroModal.show('matchrooms-modal')
       };
@@ -527,11 +617,14 @@
         return false;
       }
 
-      function getWinRateClass(wins, losses, winRate) {
+      function getWinRateClass(wins, losses) {
+          // Mirror getRecordClass so the badge shade matches the W/L count beside it:
+          // green win, red loss, orange for a played tie (1W-1L), grey only when
+          // there are no games at all.
           if (wins === 0 && losses === 0) return 'neutral';
-          if (winRate >= 50) return 'high';
-          if (winRate <= 49) return 'low';
-          return 'neutral';
+          if (wins > losses) return 'high';
+          if (losses > wins) return 'low';
+          return 'tie';
       }
 
       function getRecordClass(wins, losses) {
@@ -556,36 +649,40 @@
           // Determine classes
           const againstClass = getRecordClass(winsAgainst, lossesAgainst);
           const withClass = getRecordClass(winsWith, lossesWith);
-          const againstWrClass = getWinRateClass(winsAgainst, lossesAgainst, againstWinRate);
-          const withWrClass = getWinRateClass(winsWith, lossesWith, withWinRate);
+          const againstWrClass = getWinRateClass(winsAgainst, lossesAgainst);
+          const withWrClass = getWinRateClass(winsWith, lossesWith);
           
           const timeToDamage = player.leetifyStats?.reaction_time_ms
           const timeToDamageClass = getTimeToDamageClass(timeToDamage)
-          const preaim = player.leetifyStats?.preaim
-          const preaimClass = getPreAimClass(preaim)
+
+          // A profile lookup that failed entirely leaves these null
+          const hours = player.profile?.hours ?? '-'
+          const trust = player.profile?.trust ?? '-'
+          const bans = player.profile?.bans ?? '-'
+          const banDetails = player.profile?.banDetails ?? []
+          const bansJson = encodeURIComponent(JSON.stringify(banDetails))
 
           return `
               <tr>
                   <td onclick="openCSRep('${player.playerId}')"><span class="player-name">${player.name}</span></td>
                   <td class="text-center">
-                      <span class="score">${player.hours}</span>
+                      <span class="score">${hours}</span>
+                  </td>
+                  <td class="text-center">
+                      <span class="score ${getTrustClass(trust)}">${trust}</span>
+                  </td>
+                  <td class="text-center" onclick="openBansModal('${encodedPlayerName}', this);" data-bans='${bansJson}'>
+                      <span class="score ${getBansClass(bans)}">${bans}</span>
                   </td>
                   <td class="text-center">
                       <span class="${timeToDamageClass}">${timeToDamage}</span>
                   </td>
-                  <td class="text-center">
-                      <span class="${preaimClass}">${preaim}</span>
-                  </td>
                   <td class="text-center" onclick="openMatchroomsModal('against', this);" data-name='${encodedPlayerName}' data-matches='${againstJson}'>
                       <span class="record ${againstClass}">${winsAgainst}W - ${lossesAgainst}L</span>
-                  </td>
-                  <td class="text-center" onclick="openMatchroomsModal('against', this);" data-name='${encodedPlayerName}' data-matches='${againstJson}'>
                       <span class="winrate ${againstWrClass}">${againstWinRate}%</span>
                   </td>
                   <td class="text-center" onclick="openMatchroomsModal('with', this);" data-name='${encodedPlayerName}' data-matches='${withJson}'>
                       <span class="record ${withClass}">${winsWith}W - ${lossesWith}L</span>
-                  </td>
-                  <td class="text-center" onclick="openMatchroomsModal('with', this);" data-name='${encodedPlayerName}' data-matches='${withJson}'>
                       <span class="winrate ${withWrClass}">${withWinRate}%</span>
                   </td>
               </tr>
@@ -599,17 +696,20 @@
       const pendingPlayerData = new Map();
 
       async function getPlayerData(playerId, cached){
-        // `!= null` rather than a truthiness check: 0 hours is a real value for a
-        // private profile, and treating it as a miss re-hits the API on every kill.
-        if(cached && cached.records && cached.hours != null && cached.leetifyStats){
-          return {records: cached.records, hours: cached.hours, leetifyStats: cached.leetifyStats}
+        // A profile counts as cached only once hours resolved — `!= null` rather than a
+        // truthiness check, since 0 hours is a real value for a private profile and
+        // treating it as a miss re-hits the API on every kill.
+        const cachedProfile = cached?.profile?.hours != null ? cached.profile : null
+
+        if(cached?.records && cachedProfile && cached?.leetifyStats){
+          return {records: cached.records, profile: cachedProfile, leetifyStats: cached.leetifyStats}
         }
 
         let pending = pendingPlayerData.get(playerId)
         if(!pending){
           pending = (async () => ({
             records: cached?.records ?? await cs2TrackerDB.calculateHistoryRecords(steamUserId, playerId),
-            hours: cached?.hours ?? await getPlayHours(playerId),
+            profile: cachedProfile ?? await getPlayerProfile(playerId),
             leetifyStats: cached?.leetifyStats ?? await getLeetifyStats(playerId)
           }))()
           pendingPlayerData.set(playerId, pending)
@@ -623,7 +723,7 @@
         const tbody = document.getElementById(`${team}-players`);
         const players = await cs2TrackerDB.getLobbyPlayersByTeam(team);
         if (players.length === 0) {
-            tbody.innerHTML = '<tr><td colspan="8" class="empty-state">No players in this team</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="7" class="empty-state">No players in this team</td></tr>';
             return;
         }
         tbody.innerHTML = players.map(player => createPlayerRow(player)).join('');
@@ -1107,6 +1207,19 @@
       </header>
 
       <main>
+        <div class="modal micromodal-slide" id="bans-modal" aria-hidden="true">
+          <div class="modal__overlay" tabindex="-1" data-micromodal-close>
+            <div class="modal__container" role="dialog" aria-modal="true" aria-labelledby="bans-modal-title">
+              <header class="modal__header">
+                <h2 class="modal__title" id="bans-modal-title"></h2>
+              </header>
+              <div class="modal__content" id="bans-modal-content"></div>
+              <footer class="modal__footer">
+                <button class="btn" data-micromodal-close aria-label="Close this dialog window">Close</button>
+              </footer>
+            </div>
+          </div>
+        </div>
         <div class="modal micromodal-slide" id="matchrooms-modal" aria-hidden="true">
           <div class="modal__overlay" tabindex="-1" data-micromodal-close>
             <div class="modal__container" role="dialog" aria-modal="true" aria-labelledby="matchrooms-modal-title">
@@ -1115,6 +1228,7 @@
               </header>
               <div class="modal__content" id="matchrooms-modal-content"></div>
               <footer class="modal__footer">
+                <button class="btn" onclick="openAllMatchrooms()">Open all</button>
                 <button class="btn" data-micromodal-close aria-label="Close this dialog window">Close</button>
               </footer>
             </div>
@@ -1133,23 +1247,25 @@
         <div class="lobby-container">
             <!-- CT Team -->
             <div class="team-section team-ct">
-                <div class="team-header">Counter-Terrorists</div>
+                <div class="team-header">
+                    <span>Counter-Terrorists</span>
+                    <button class="open-all" onclick="openAllCSRep('CT')">Open all</button>
+                </div>
                 <table id="ct-table">
                     <thead>
                         <tr>
                             <th>Player</th>
                             <th class="text-center">Hours</th>
+                            <th class="text-center">Trust</th>
+                            <th class="text-center">Bans</th>
                             <th class="text-center">TTD</th>
-                            <th class="text-center">Preaim °</th>
                             <th class="text-center">All time vs Them</th>
-                            <th class="text-center">Win %</th>
                             <th class="text-center">All time w/ Them</th>
-                            <th class="text-center">Win %</th>
                         </tr>
                     </thead>
                     <tbody id="CT-players">
                         <tr>
-                            <td colspan="8" class="loading">No players in this team</td>
+                            <td colspan="7" class="loading">No players in this team</td>
                         </tr>
                     </tbody>
                 </table>
@@ -1157,23 +1273,25 @@
 
             <!-- T Team -->
             <div class="team-section team-t">
-                <div class="team-header">Terrorists</div>
+                <div class="team-header">
+                    <span>Terrorists</span>
+                    <button class="open-all" onclick="openAllCSRep('T')">Open all</button>
+                </div>
                 <table id="t-table">
                     <thead>
                         <tr>
                             <th>Player</th>
                             <th class="text-center">Hours</th>
+                            <th class="text-center">Trust</th>
+                            <th class="text-center">Bans</th>
                             <th class="text-center">TTD</th>
-                            <th class="text-center">Preaim °</th>
                             <th class="text-center">All time vs Them</th>
-                            <th class="text-center">Win %</th>
                             <th class="text-center">All time w/ Them</th>
-                            <th class="text-center">Win %</th>
                         </tr>
                     </thead>
                     <tbody id="T-players">
                         <tr>
-                            <td colspan="8" class="loading">No players in this team</td>
+                            <td colspan="7" class="loading">No players in this team</td>
                         </tr>
                     </tbody>
                 </table>

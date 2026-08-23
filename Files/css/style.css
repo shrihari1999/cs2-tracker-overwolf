@@ -254,6 +254,12 @@ button svg, i svg {
   background-color: #c21913;
 }
 
+.modal__footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
 header {
   flex-shrink: 0;
   display: flex;
@@ -411,6 +417,31 @@ html.maximized .resize {
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 1px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+}
+
+.open-all {
+    /* the global `button, i` rule forces a 30x30 icon box — undo that here */
+    width: auto;
+    height: auto;
+    flex-shrink: 0;
+    white-space: nowrap;
+    font-family: inherit;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: inherit;
+    background-color: rgba(255, 255, 255, 0.08);
+    border-radius: 2px;
+    padding: 4px 12px;
+    cursor: pointer;
+}
+
+.open-all:hover {
+    background-color: rgba(255, 255, 255, 0.18);
 }
 
 .team-ct .team-header {
@@ -469,12 +500,11 @@ td {
 
 th:nth-child(1), td:nth-child(1) { width: 22%; }  /* Player name */
 th:nth-child(2), td:nth-child(2) { width: 10%; border-left: 1px solid grey; }  /* Hours */
-th:nth-child(3), td:nth-child(3) { width: 10%; }  /* Time to Damage */
-th:nth-child(4), td:nth-child(4) { width: 10%; }  /* Pre-aim Degree */
-th:nth-child(5), td:nth-child(5) { width: 14%; border-left: 1px solid grey; }  /* All time vs */
-th:nth-child(6), td:nth-child(6) { width: 10%; }  /* Win % */
-th:nth-child(7), td:nth-child(7) { width: 14%; }  /* All time with */
-th:nth-child(8), td:nth-child(8) { width: 10%; }  /* Win % */
+th:nth-child(3), td:nth-child(3) { width: 10%; }  /* Trust */
+th:nth-child(4), td:nth-child(4) { width: 10%; }  /* Bans */
+th:nth-child(5), td:nth-child(5) { width: 10%; }  /* Time to Damage */
+th:nth-child(6), td:nth-child(6) { width: 19%; border-left: 1px solid grey; }  /* All time vs + win % */
+th:nth-child(7), td:nth-child(7) { width: 19%; }  /* All time with + win % */
 
 tbody tr:last-child td {
     border-bottom: none;
@@ -506,6 +536,26 @@ tbody tr:last-child td {
     font-weight: 600;
 }
 
+.trust-high {
+    color: #4caf50;
+}
+
+.trust-good {
+    color: #ffeb3b;
+}
+
+.trust-mid {
+    color: #ffc107;
+}
+
+.trust-low {
+    color: #ff9800;
+}
+
+.trust-bad {
+    color: #f44336;
+}
+
 .winrate {
     font-size: 13px;
     padding: 3px 8px;
@@ -530,8 +580,18 @@ tbody tr:last-child td {
     color: #8a8a8a;
 }
 
+.winrate.tie {
+    background-color: rgba(255, 165, 0, 0.15);
+    color: #ffa500;
+}
+
 .record {
     font-size: 13px;
+}
+
+/* win rate sits beside the record in the same cell */
+.record + .winrate {
+    margin-left: 6px;
 }
 
 .empty-state {
@@ -626,6 +686,52 @@ tbody tr:last-child td {
 }
 
 .matchroom-result.matchroom-result-tie{
+  color: #8a8a8a;
+}
+
+.ban-entry {
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  background-color: #1a1a1a;
+  border-left: 3px solid #f44336;
+  border-radius: 2px;
+}
+
+.ban-entry:last-child {
+  margin-bottom: 0;
+}
+
+.ban-entry-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ban-source {
+  font-weight: 600;
+  color: #dedede;
+}
+
+.ban-type {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  color: #f44336;
+  background-color: rgba(244, 67, 54, 0.12);
+  padding: 2px 8px;
+  border-radius: 2px;
+}
+
+.ban-reason {
+  margin-top: 6px;
+  font-size: 13px;
+  color: #b0b0b0;
+}
+
+.ban-dates {
+  margin-top: 6px;
+  font-size: 12px;
   color: #8a8a8a;
 }
 
