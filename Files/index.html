@@ -10,6 +10,8 @@
     <script>
       // Window functions
       function dragMove(){
+        // Dragging from a button can swallow its click
+        if (window.event?.target?.closest?.('button, a, input, select')) return;
         overwolf.windows.getCurrentWindow(function(result){
           if (result.status=="success" && result.window.state !== "Maximized"){
             overwolf.windows.dragMove(result.window.id);
@@ -327,6 +329,27 @@
             tx.objectStore('playerMatches').clear();
             tx.oncomplete = () => resolve();
             tx.onerror = () => reject(tx.error);
+          });
+        }
+
+        // Delete matches saved without any players, so the next sync fetches them again
+        async deleteBlankMatches() {
+          return new Promise((resolve, reject) => {
+            const tx = this.db.transaction('matches', 'readwrite');
+            let deletedCount = 0;
+            tx.objectStore('matches').openCursor().onsuccess = (event) => {
+              const cursor = event.target.result;
+              if (!cursor) return;
+              const { team1, team2 } = cursor.value;
+              if (!team1?.playerIds?.length && !team2?.playerIds?.length) {
+                cursor.delete();
+                deletedCount++;
+              }
+              cursor.continue();
+            };
+            tx.oncomplete = () => resolve(deletedCount);
+            tx.onerror = () => reject(tx.error);
+            tx.onabort = () => reject(tx.error);
           });
         }
 
@@ -778,17 +801,11 @@
       }
 
       // Rate limiting helpers for csstats.gg
-      function extractJSObject(scriptText, idx) {
-        const start = scriptText.indexOf('{', idx);
-        let depth = 0;
-        for (let i = start; i < scriptText.length; i++) {
-          if (scriptText[i] === '{') depth++;
-          else if (scriptText[i] === '}') depth--;
-          if (depth === 0) return JSON.parse(scriptText.substring(start, i + 1));
-        }
-        return null;
-      }
+      // The site refused the request (403), usually a Cloudflare browser check.
+      // Retrying doesn't help until the user has passed the check.
+      class BlockedError extends Error {}
 
+      // Returns the page text, or null if it couldn't be fetched. Throws BlockedError on a 403.
       async function fetchWithRetry(url, retries = 3, baseDelay = 5000) {
         for (let attempt = 0; attempt < retries; attempt++) {
           try {
@@ -796,15 +813,19 @@
             if (response.ok) {
               return await response.text();
             }
-            if (response.status === 429 || response.status === 403) {
+            if (response.status === 403) {
+              throw new BlockedError(`Blocked (403) on ${url}`);
+            }
+            if (response.status === 429) {
               const delay = baseDelay * Math.pow(2, attempt);
-              console.warn(`Rate limited on ${url}, retrying in ${delay}ms (attempt ${attempt + 1}/${retries})`);
+              console.warn(`Rate limited (429) on ${url}, retrying in ${delay}ms (attempt ${attempt + 1}/${retries})`);
               await new Promise(r => setTimeout(r, delay));
               continue;
             }
             console.error(`Failed to fetch ${url}: ${response.status}`);
             return null;
           } catch (error) {
+            if (error instanceof BlockedError) throw error;
             console.error(`Network error fetching ${url}:`, error);
             if (attempt < retries - 1) {
               await new Promise(r => setTimeout(r, baseDelay));
@@ -833,107 +854,185 @@
         return results;
       }
 
-      async function fetchUserHistoryFromCsStats(){
+      // Reads a csstats.gg match page. Returns null if the page doesn't have a
+      // valid date, both scores and players on both teams.
+      function parseCsStatsMatch(matchId, html) {
+        const matchDoc = new DOMParser().parseFromString(html, 'text/html');
+        const dateLabel = Array.from(matchDoc.querySelectorAll('.mrx-chip .k')).find(el => el.textContent.trim() === 'Date');
+        const dateStr = dateLabel?.nextSibling?.textContent.trim() ?? '';
+        const timestamp = new Date(dateStr.replace(/(\d+)(st|nd|rd|th)/, '$1')).getTime();
+        if (Number.isNaN(timestamp)) return null;
+
+        // The scoreboard is a flat list: a team header, that team's player rows,
+        // then the other team's header and rows.
+        const teams = [];
+        for (const el of matchDoc.querySelectorAll('#msb-grid-block .msb-team, #msb-grid-block .msb-row')) {
+          if (el.classList.contains('msb-team')) {
+            teams.push({ score: parseInt(el.querySelector('.score')?.textContent, 10), playerIds: [] });
+            continue;
+          }
+          const playerId = el.querySelector('.msb-name a[href*="/player/"]')?.getAttribute('href').match(/\/player\/(\d+)/)?.[1];
+          if (playerId && teams.length) teams[teams.length - 1].playerIds.push(playerId);
+        }
+        if (teams.length !== 2 || teams.some(team => Number.isNaN(team.score) || !team.playerIds.length)) return null;
+
+        const match = { matchId, timestamp, team1: teams[0], team2: teams[1] };
+        return match;
+      }
+
+      // csstats.gg only gives the match list to its own player page, so the page is
+      // opened in CsStatsWindow and js/csstats-reader.js sends us the list from there.
+      // The window stays hidden and is always closed again: a browser check can't be
+      // completed in it, only in Overwolf's own browser (see completeCsStatsCheck).
+      let csStatsTimer = null;
+      let csStatsAliveTimer = null;
+      let csStatsSyncing = false;
+
+      function closeCsStatsWindow() {
+        clearTimeout(csStatsTimer);
+        clearTimeout(csStatsAliveTimer);
+        overwolf.windows.close('CsStatsWindow', () => {});
+      }
+
+      function stopCsStatsSync(reason) {
+        console.warn('csstats.gg match list not loaded:', reason);
+        closeCsStatsWindow();
+        showSyncFailure(`${reason} Complete the Cloudflare check to try again.`, true);
+      }
+
+      function fetchUserHistoryFromCsStats() {
+        updateSyncStatus('Loading your match list from csstats.gg...');
+        clearTimeout(csStatsTimer);
+        // The page itself can take a minute or more to load its stats
+        csStatsTimer = setTimeout(() => stopCsStatsSync('csstats.gg took too long.'), 180000);
+
+        overwolf.windows.obtainDeclaredWindow('CsStatsWindow', (result) => {
+          if (!result.success && result.status !== 'success') {
+            clearTimeout(csStatsTimer);
+            console.error('Could not open CsStatsWindow:', result.error);
+            showSyncFailure('Sync failed: could not open the csstats.gg window');
+            return;
+          }
+          overwolf.windows.hide(result.window.id, () => {});
+        });
+      }
+
+      // Overwolf's browser shares its cookies with the app, so passing the check there counts here too
+      // The sync starts by itself shortly after, giving the check time to finish.
+      function completeCsStatsCheck() {
+        if (csStatsSyncing) return;
+        console.log('Cloudflare check opened');
+        overwolf.utils.openUrlInOverwolfBrowser(`https://csstats.gg/player/${steamUserId}`);
+
+        let secondsLeft = 10;
+        const tick = () => {
+          if (secondsLeft === 0) {
+            fetchUserHistoryFromCsStats();
+            return;
+          }
+          updateSyncStatus(`Complete the check in the browser window. Sync starts in ${secondsLeft}s...`);
+          secondsLeft--;
+          csStatsTimer = setTimeout(tick, 1000);
+        };
+        clearTimeout(csStatsTimer);
+        tick();
+      }
+
+      async function handleCsStatsMessage(message) {
+        if (message.id === 'csstats-alive') {
+          // Sent every second while the player page is open. It stops when the page
+          // is replaced by a browser check, where our script doesn't run.
+          clearTimeout(csStatsAliveTimer);
+          if (!csStatsSyncing) {
+            csStatsAliveTimer = setTimeout(() => stopCsStatsSync('csstats.gg wants to check your browser.'), 15000);
+          }
+          return;
+        }
+        if (message.id !== 'csstats-matches' || csStatsSyncing) return;
+
+        const content = typeof message.content === 'string' ? JSON.parse(message.content) : message.content;
+        const { playerId, matchIds } = content || {};
+        if (playerId !== steamUserId || !Array.isArray(matchIds)) return;
+        if (await cs2TrackerDB.getDataSource() !== 'csstats') return;
+
+        csStatsSyncing = true;
+        console.log(`Received ${matchIds.length} match IDs from csstats.gg`);
+        closeCsStatsWindow();
+        await syncCsStatsMatches(matchIds);
+        csStatsSyncing = false;
+      }
+
+      async function syncCsStatsMatches(matchIds) {
         try {
-          const html = await fetchWithRetry(`https://csstats.gg/player/${steamUserId}/stats`);
-          if (!html) {
-            console.error('Failed to fetch player stats from csstats.gg');
+          const existingMatchIds = new Set(await cs2TrackerDB.getExistingMatches())
+          const newMatchIds = matchIds.filter(matchId => !existingMatchIds.has(matchId));
+
+          if (newMatchIds.length === 0) {
+            console.log('No new matches to sync');
+            updateSyncStatus('');
             return;
           }
 
-          const doc = new DOMParser().parseFromString(html, 'text/html');
-          const scripts = doc.querySelectorAll('script')
+          console.log(`Syncing ${newMatchIds.length} matches from csstats.gg (rate limited)...`);
 
-          for (let i = 0; i < scripts.length; i++) {
-            const script = scripts[i];
-            const idx = script.textContent.indexOf('var stats =')
-            if(idx !== -1){
-              let stats = extractJSObject(script.textContent, idx)
-              let matchIds = stats.matches
-              const existingMatchIds = new Set(await cs2TrackerDB.getExistingMatches())
-              const newMatchIds = matchIds.filter(matchId => !existingMatchIds.has(matchId));
+          const batchSize = 3;
+          const delayMs = 2000;
+          let syncedCount = 0;
+          let failedCount = 0;
 
-              if (newMatchIds.length === 0) {
-                console.log('No new matches to sync');
-                updateSyncStatus('');
-                return;
+          for (let i = 0; i < newMatchIds.length; i += batchSize) {
+            const batchMatchIds = newMatchIds.slice(i, i + batchSize);
+            const batchUrls = batchMatchIds.map(matchId => `https://csstats.gg/match/${matchId}`);
+
+            // Fetch batch
+            updateSyncStatus(`Fetching ${Math.min(i + batchSize, newMatchIds.length)}/${newMatchIds.length} matches...`);
+            const batchResults = await Promise.all(batchUrls.map(url => fetchWithRetry(url)));
+
+            // Process and save each match in the batch immediately
+            for (let j = 0; j < batchResults.length; j++) {
+              const newMatchHtml = batchResults[j];
+              const matchId = batchMatchIds[j];
+              const simplifiedNewMatch = newMatchHtml ? parseCsStatsMatch(matchId, newMatchHtml) : null;
+              if (!simplifiedNewMatch) {
+                // Not saved, so the next sync tries it again
+                console.warn(`Skipped match ${matchId}: ${newMatchHtml ? 'page has no usable match data' : 'could not fetch page'}`);
+                failedCount++;
+                continue;
               }
 
-              console.log(`Syncing ${newMatchIds.length} matches from csstats.gg (rate limited)...`);
-
-              const batchSize = 3;
-              const delayMs = 2000;
-              let syncedCount = 0;
-
-              for (let i = 0; i < newMatchIds.length; i += batchSize) {
-                const batchMatchIds = newMatchIds.slice(i, i + batchSize);
-                const batchUrls = batchMatchIds.map(matchId => `https://csstats.gg/match/${matchId}`);
-
-                // Fetch batch
-                updateSyncStatus(`Fetching ${Math.min(i + batchSize, newMatchIds.length)}/${newMatchIds.length} matches...`);
-                const batchResults = await Promise.all(batchUrls.map(url => fetchWithRetry(url)));
-
-                // Process and save each match in the batch immediately
-                for (let j = 0; j < batchResults.length; j++) {
-                  const newMatchHtml = batchResults[j];
-                  if (!newMatchHtml) continue;
-
-                  const matchId = batchMatchIds[j];
-                  const matchDoc = new DOMParser().parseFromString(newMatchHtml, 'text/html');
-                  let dateStr = matchDoc.querySelector('#last-info .info span:nth-child(2)')
-                  let simplifiedNewMatch = {
-                    matchId: matchId,
-                    timestamp: dateStr ? new Date(dateStr.textContent.replace(/(\d+)(st|nd|rd|th)/, '$1')).getTime() : Date.now()
-                  }
-
-                  // Use tbody elements for team boundaries. csstats.gg uses separate
-                  // tbodies per team (with possible separator tbodies in between).
-                  // Filter to tbodies that contain player links to skip separators.
-                  let table = matchDoc.querySelector('table.scoreboard')
-                  let teamTbodies = table
-                    ? Array.from(table.querySelectorAll('tbody')).filter(tb => tb.querySelector('.player-link'))
-                    : []
-
-                  for (let t = 0; t < 2; t++) {
-                    let scoreEl = matchDoc.querySelector(`.team-${t}-score`)
-                    let score = scoreEl ? Number(scoreEl.textContent) : 0
-                    let playerIds
-
-                    if (teamTbodies.length >= 2) {
-                      let links = teamTbodies[t].querySelectorAll('.player-link')
-                      playerIds = Array.from(links).map(link => link.href.split('player/')[1])
-                    } else {
-                      // Fallback: use all player-links split by position
-                      let allLinks = Array.from(matchDoc.getElementsByClassName('player-link'))
-                      playerIds = allLinks.slice(t * 5, (t + 1) * 5).map(link => link.href.split('player/')[1])
-                    }
-
-                    simplifiedNewMatch[`team${t+1}`] = {score: score, playerIds: playerIds}
-                  }
-
-                  try {
-                    await cs2TrackerDB.addMatch(simplifiedNewMatch);
-                    syncedCount++;
-                    updateSyncStatus(`Synced ${syncedCount}/${newMatchIds.length} matches...`);
-                    updateMatchCount();
-                  } catch (err) {
-                    console.error('Failed to save match:', matchId, err);
-                  }
-                }
-
-                // Rate limit delay between batches
-                if (i + batchSize < newMatchIds.length) {
-                  const jitter = Math.random() * 1000;
-                  await new Promise(r => setTimeout(r, delayMs + jitter));
-                }
+              try {
+                await cs2TrackerDB.addMatch(simplifiedNewMatch);
+                syncedCount++;
+                updateSyncStatus(`Synced ${syncedCount}/${newMatchIds.length} matches...`);
+                updateMatchCount();
+              } catch (err) {
+                console.error('Failed to save match:', matchId, err);
+                failedCount++;
               }
-              console.log(`Successfully synced ${syncedCount} matches from csstats.gg`);
-              updateSyncStatus('');
+            }
+
+            // Don't work through the whole list if csstats.gg isn't returning usable pages
+            if (!syncedCount && failedCount >= 9) break;
+
+            // Rate limit delay between batches
+            if (i + batchSize < newMatchIds.length) {
+              const jitter = Math.random() * 1000;
+              await new Promise(r => setTimeout(r, delayMs + jitter));
             }
           }
+          console.log(`Successfully synced ${syncedCount} matches from csstats.gg`);
+          if (failedCount) {
+            showSyncFailure(`Synced ${syncedCount}/${newMatchIds.length} matches, ${failedCount} could not be read`);
+          } else {
+            updateSyncStatus('');
+          }
         } catch (error) {
-          console.error('Error in fetchUserHistoryFromCsStats:', error);
-          updateSyncStatus('');
+          console.error('Error in syncCsStatsMatches:', error);
+          if (error instanceof BlockedError) {
+            showSyncFailure('csstats.gg blocked a match page. Complete the Cloudflare check to continue.', true);
+          } else {
+            showSyncFailure('Sync failed: unexpected error');
+          }
         }
       }
 
@@ -1080,24 +1179,6 @@
         }
       }
 
-      async function getCsStatsMatchCount(steamId) {
-        try {
-          const html = await fetchWithRetry(`https://csstats.gg/player/${steamId}/stats`);
-          if (!html) return null;
-          const doc = new DOMParser().parseFromString(html, 'text/html');
-          for (const script of doc.querySelectorAll('script')) {
-            const idx = script.textContent.indexOf('var stats =');
-            if (idx !== -1) {
-              const stats = extractJSObject(script.textContent, idx);
-              return stats?.matches?.length ?? null;
-            }
-          }
-          return null;
-        } catch {
-          return null;
-        }
-      }
-
       function updateSyncStatus(message) {
         const syncStatus = document.getElementById('sync-status');
         if (message) {
@@ -1106,6 +1187,22 @@
         } else {
           syncStatus.style.display = 'none';
         }
+        document.getElementById('sync-actions').style.display = 'none';
+      }
+
+      // Shows a message with one button: the Cloudflare check if csstats.gg needs it
+      // (which also starts the sync), otherwise a plain retry.
+      function showSyncFailure(message, needsCheck = false) {
+        updateSyncStatus(message);
+        document.getElementById('sync-actions').style.display = 'flex';
+        document.getElementById('csstats-check').style.display = needsCheck ? '' : 'none';
+        document.getElementById('retry-sync').style.display = needsCheck ? 'none' : '';
+      }
+
+      function retrySync() {
+        console.log('Retry sync clicked');
+        updateSyncStatus('Retrying sync...');
+        fetchUserHistory(true);
       }
 
       async function updateMatchCount() {
@@ -1114,7 +1211,7 @@
         matchCount.textContent = `${matchIds.length} matches in database`;
       }
 
-      async function fetchUserHistory(){
+      async function fetchUserHistory(isRetry = false){
         const dataSource = await cs2TrackerDB.getDataSource();
 
         // Check if data source changed and needs re-sync
@@ -1124,8 +1221,10 @@
           localStorage.removeItem('dataSourceChanged');
         }
 
-        if (dataSource === 'csstats') {
-          await fetchUserHistoryFromCsStats();
+        if (dataSource === 'csstats' && !isRetry) {
+          showSyncFailure('Complete the Cloudflare check to sync your matches.', true);
+        } else if (dataSource === 'csstats') {
+          fetchUserHistoryFromCsStats();
         } else {
           fetchUserHistoryFromTracker();
         }
@@ -1159,6 +1258,13 @@
       document.addEventListener("DOMContentLoaded", async function(){
         // Initialize db
         await cs2TrackerDB.init();
+        try {
+          const deletedCount = await cs2TrackerDB.deleteBlankMatches();
+          if (deletedCount) console.warn(`Deleted ${deletedCount} blank matches`);
+        } catch (err) {
+          console.error('Failed to delete blank matches:', err);
+        }
+        overwolf.windows.onMessageReceived.addListener(handleCsStatsMessage);
         // Initialize app
         init()
       })
@@ -1238,6 +1344,10 @@
             <h2>CS2 Tracker</h2>
             <p id="status">Waiting for Steam Profile URL or ID...</p>
             <p id="sync-status" style="display: none; font-size: 12px; color: #888;"></p>
+            <div class="btn-group" id="sync-actions" style="display: none;">
+              <button class="btn" id="csstats-check" onclick="completeCsStatsCheck();">Complete Cloudflare check</button>
+              <button class="btn" id="retry-sync" onclick="retrySync();">Retry sync</button>
+            </div>
             <p id="match-count" style="font-size: 12px; color: #888;"></p>
             <div class="btn-group">
               <button class="btn" id="open-subwindow" onclick="openSubWindow();">Enter Steam Profile URL or ID</button>

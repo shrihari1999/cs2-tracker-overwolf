@@ -59,8 +59,26 @@
 					"height":500
 				},
 				"disable_hardware_acceleration": true
+			},
+			"CsStatsWindow":{
+				"file":"Files/csstats.html",
+				"transparent":false,
+				"resizable":true,
+				"native_window": true,
+				"desktop_only": true,
+				"block_top_window_navigation": false,
+				"size":{
+					"width":1200,
+					"height":850
+				}
 			}
 		},
+		"content_scripts": [
+			{
+				"matches": ["https://csstats.gg/*", "https://csstats.gg/.*"],
+				"js": ["Files/js/csstats-reader.js"]
+			}
+		],
 		"externally_connectable": {
 			"matches": [
 				"https://*.tracker.gg",

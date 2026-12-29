@@ -142,14 +142,11 @@
 				updateDropdownLabels(null, null);
 
 				const mainWindow = overwolf.windows.getMainWindow();
-				const [trackerCount, csstatsCount] = await Promise.all([
-					mainWindow.getTrackerMatchCount(steamId).catch(() => null),
-					mainWindow.getCsStatsMatchCount(steamId).catch(() => null)
-				]);
+				const trackerCount = await mainWindow.getTrackerMatchCount(steamId).catch(() => null);
 
 				if (lastFetchedSteamId !== steamId) return;
 
-				updateDropdownLabels(trackerCount, csstatsCount);
+				updateDropdownLabels(trackerCount, null);
 				select.disabled = false;
 			}
 
